@@ -15,7 +15,7 @@ require (
 	github.com/prometheus/exporter-toolkit v0.16.0
 	github.com/smartystreets/goconvey v1.8.1
 	golang.org/x/crypto v0.49.0
-	gopkg.in/ini.v1 v1.67.1
+	gopkg.in/ini.v1 v1.67.2
 	gopkg.in/yaml.v3 v3.0.1
 )
 

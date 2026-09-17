@@ -6,7 +6,14 @@ FROM golang:1.25 AS build
 LABEL stage=intermediate
 WORKDIR /app
 COPY . .
-RUN CGO_ENABLED=0 go build -o /app/bin/mysqld_exporter .
+## ldflags populate mysqld_exporter_build_info / --version, which stay empty on a plain `go build`.
+RUN CGO_ENABLED=0 go build \
+      -ldflags="-X github.com/prometheus/common/version.Version=$(cat VERSION) \
+                -X github.com/prometheus/common/version.Revision=dba-ssh-tunnel \
+                -X github.com/prometheus/common/version.Branch=main \
+                -X github.com/prometheus/common/version.BuildUser=dba-fork \
+                -X github.com/prometheus/common/version.BuildDate=$(date -u +%Y%m%d-%H:%M:%S)" \
+      -o /app/bin/mysqld_exporter .
 
 # stage 2: runtime
 FROM alpine:3.22.0 AS dist
@@ -14,8 +21,11 @@ LABEL org.opencontainers.image.title="mysqld_exporter.dba"
 LABEL org.opencontainers.image.description="Prometheus mysqld_exporter fork with SSH tunnel support"
 LABEL org.opencontainers.image.source="https://github.com/DiegoDAF/mysqld_exporter.dba"
 LABEL org.opencontainers.image.licenses="Apache-2.0"
+LABEL org.opencontainers.image.version="0.20.0"
 
 COPY --from=build /app/bin/mysqld_exporter /bin/mysqld_exporter
 EXPOSE 9104
-USER nobody
+## Runs as root to access mounted Docker secrets (.dsn files owned by host user).
+## Safe when used with network_mode: host — no additional attack surface vs the exporter itself.
+## To run as non-root, make the .dsn file world-readable (not recommended: contains password).
 ENTRYPOINT ["/bin/mysqld_exporter"]

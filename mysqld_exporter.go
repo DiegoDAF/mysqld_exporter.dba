@@ -17,9 +17,12 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/alecthomas/kingpin/v2"
@@ -78,6 +81,14 @@ var (
 		"exporter.log_slow_filter",
 		"Add a log_slow_filter to avoid slow query logging of scrapes. NOTE: Not supported by Oracle MySQL.",
 	).Default("false").Bool()
+	exporterQueryTimeout = kingpin.Flag(
+		"exporter.query_timeout",
+		"Per-scraper query timeout (in seconds). 0 disables the timeout.",
+	).Default("0").Int()
+	exporterMaxOpenConns = kingpin.Flag(
+		"exporter.max_open_connections",
+		"Maximum number of open connections to the database per scrape. Must be >= 1.",
+	).Default("2").Int()
 	toolkitFlags = webflag.AddFlags(kingpin.CommandLine, ":9104")
 	c            = config.MySqlConfigHandler{
 		Config: &config.Config{},
@@ -178,6 +189,7 @@ func init() {
 
 func newHandler(scrapers []collector.Scraper, logger *slog.Logger, yamlDSN string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		const authModule string = "client"
 		var dsn string
 		var err error
 		target := ""
@@ -186,18 +198,18 @@ func newHandler(scrapers []collector.Scraper, logger *slog.Logger, yamlDSN strin
 			target = q.Get("target")
 		}
 
-		// YAML mode: use pre-resolved (and possibly tunnel-rewritten) DSN directly,
-		// bypassing .my.cnf parsing. Preserves backward compat when --config.yaml is not set.
+		// YAML mode: use the pre-resolved (and possibly tunnel-rewritten) DSN directly,
+		// bypassing .my.cnf parsing. Preserves upstream behavior when --config.yaml is unset.
 		if yamlDSN != "" {
 			dsn = yamlDSN
 		} else {
 			cfg := c.GetConfig()
-			cfgsection, ok := cfg.Sections["client"]
+			cfgsection, ok := cfg.Sections[authModule]
 			if !ok {
-				logger.Error("Failed to parse section [client] from config file", "err", err)
+				logger.Error(fmt.Sprintf("Failed to parse section [%s] from config file", authModule), "err", err)
 			}
-			if dsn, err = cfgsection.FormDSN(target); err != nil {
-				logger.Error("Failed to form dsn from section [client]", "err", err)
+			if dsn, err = cfgsection.FormDSN(target, authModule); err != nil {
+				logger.Error(fmt.Sprintf("Failed to form dsn from section [%s]", authModule), "err", err)
 			}
 		}
 
@@ -227,6 +239,8 @@ func newHandler(scrapers []collector.Scraper, logger *slog.Logger, yamlDSN strin
 			collector.EnableLockWaitTimeout(*enableExporterLockTimeout),
 			collector.SetLockWaitTimeout(*exporterLockTimeout),
 			collector.SetSlowLogFilter(*slowLogFilter),
+			collector.SetQueryTimeout(time.Duration(*exporterQueryTimeout)*time.Second),
+			collector.SetMaxOpenConns(*exporterMaxOpenConns),
 		))
 
 		gatherers := prometheus.Gatherers{
@@ -239,12 +253,27 @@ func newHandler(scrapers []collector.Scraper, logger *slog.Logger, yamlDSN strin
 	}
 }
 
+func validateExporterFlags(maxOpenConns, queryTimeout int) error {
+	if maxOpenConns < 1 {
+		return fmt.Errorf("invalid value for --exporter.max_open_connections, must be >= 1: %d", maxOpenConns)
+	}
+	if queryTimeout < 0 {
+		return fmt.Errorf("invalid value for --exporter.query_timeout, must be >= 0: %d", queryTimeout)
+	}
+	return nil
+}
+
 func main() {
+	// Sort scrapers by name so that flag registration and processing happen
+	// in a deterministic order, as map iteration order is undefined.
+	sortedScrapers := slices.SortedFunc(maps.Keys(scrapers), func(a, b collector.Scraper) int {
+		return strings.Compare(a.Name(), b.Name())
+	})
 	// Generate ON/OFF flags for all scrapers.
 	scraperFlags := map[collector.Scraper]*bool{}
-	for scraper, enabledByDefault := range scrapers {
+	for _, scraper := range sortedScrapers {
 		defaultOn := "false"
-		if enabledByDefault {
+		if scrapers[scraper] {
 			defaultOn = "true"
 		}
 
@@ -267,11 +296,15 @@ func main() {
 	logger.Info("Starting mysqld_exporter", "version", version.Info())
 	logger.Info("Build context", "build_context", version.BuildContext())
 
-	// If --config.yaml is set, load it and establish SSH tunnel (if configured).
-	// This sets yamlDSN which overrides the .my.cnf DSN path at request time.
+	if err := validateExporterFlags(*exporterMaxOpenConns, *exporterQueryTimeout); err != nil {
+		logger.Error(err.Error())
+		os.Exit(1)
+	}
+
+	// If --config.yaml is set, load it and establish the SSH tunnel (when configured).
+	// This sets yamlDSN, which overrides the .my.cnf DSN path at request time.
 	// When --config.yaml is empty, behavior is 100% upstream-compatible.
 	var yamlDSN string
-	var tunnelMgr *tunnel.Manager
 	if *configYaml != "" {
 		yamlCfg, err := config.LoadYAMLConfig(*configYaml)
 		if err != nil {
@@ -282,7 +315,7 @@ func main() {
 			logger.Error("yaml config must have exactly one service", "found", len(yamlCfg.Services))
 			os.Exit(1)
 		}
-		tunnelMgr = tunnel.NewManager(context.Background())
+		tunnelMgr := tunnel.NewManager(context.Background())
 		var serviceID string
 		var svc *config.ServiceConfig
 		for id, s := range yamlCfg.Services {
@@ -308,8 +341,8 @@ func main() {
 
 	// Register only scrapers enabled by flag.
 	enabledScrapers := []collector.Scraper{}
-	for scraper, enabled := range scraperFlags {
-		if *enabled {
+	for _, scraper := range sortedScrapers {
+		if *scraperFlags[scraper] {
 			logger.Info("Scraper enabled", "scraper", scraper.Name())
 			enabledScrapers = append(enabledScrapers, scraper)
 		}
